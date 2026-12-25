@@ -103,6 +103,14 @@ type endpoint struct {
 	heartbeatDisabled bool
 	probeUDPLifetime  *probeUDPLifetime // UDP path lifetime probing; nil if disabled
 
+	// Low-power mode state; see lowpower.go.
+	lowPowerVerify        *time.Timer // non-nil while re-verifying bestAddr
+	lowPowerVerifyAt      mono.Time   // when lowPowerVerify was started
+	lowPowerUnanswered    int         // batches sent since we last received on bestAddr
+	lowPowerSuspect       bool        // whether bestAddr failed re-verification
+	lowPowerFailures      int         // discovery attempts since we last had a direct path
+	lowPowerNextDiscovery mono.Time   // don't look for direct paths before this
+
 	expired         bool // whether the node has expired
 	isWireguardOnly bool // whether the endpoint is WireGuard only. Must not be changed after initializing the endpont.
 	relayCapable    bool // whether the node is capable of speaking via a [tailscale.com/net/udprelay.Server]
@@ -593,6 +601,7 @@ func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
 		// to DERP.
 		de.mu.Lock()
 		if de.heartbeatDisabled && de.bestAddr.epAddr == src {
+			de.lowPowerUnanswered = 0
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 		}
 		de.mu.Unlock()
@@ -1119,6 +1128,8 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 
 	now := mono.Now()
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
+	var altAddr epAddr   // if valid, an extra address to send to
+	var pingFirst func() // if non-nil, sends a ping that should go before the data
 
 	if !hasUDPTransport {
 		// There are no UDP paths to discover; everything goes over DERP.
@@ -1126,7 +1137,17 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		if startWGPing {
 			de.sendWireGuardOnlyPingsLocked(now)
 		}
+	} else if de.c.lowPowerOn.Load() {
+		var useDERP bool
+		useDERP, pingFirst = de.lowPowerSendLocked(now)
+		if !useDERP && !forceMirror {
+			derpAddr = netip.AddrPort{}
+		}
+		de.c.noteLowPowerSend(now)
 	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
+		if k := de.c.controlKnobs; k != nil && k.LowPowerPeers.Load() {
+			altAddr = de.recentPingAddrLocked(udpAddr)
+		}
 		de.sendDiscoPingsLocked(now, true)
 		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
@@ -1148,6 +1169,12 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 	}
 	var err error
+	if pingFirst != nil {
+		pingFirst()
+	}
+	if altAddr.ap.IsValid() {
+		de.c.sendUDPBatch(flow, altAddr, buffs, offset)
+	}
 	if hasUDPTransport && udpAddr.ap.IsValid() {
 		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
 
@@ -1360,6 +1387,13 @@ const (
 // is interested in the result (such as a CLI "tailscale ping" or a c2n ping
 // request, etc)
 func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose discoPingPurpose, size int, resCB *pingResultAndCallback) {
+	de.prepareDiscoPingLocked(ep, now, purpose, size, resCB, func(send func()) { go send() })
+}
+
+// prepareDiscoPingLocked is startDiscoPingLocked, but it passes a func that
+// sends each ping to run, for callers that need to control when it's sent. The
+// func must not be called with de.mu held.
+func (de *endpoint) prepareDiscoPingLocked(ep epAddr, now mono.Time, purpose discoPingPurpose, size int, resCB *pingResultAndCallback, run func(send func())) {
 	if runtime.GOOS == "js" {
 		return
 	}
@@ -1420,7 +1454,8 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 		if purpose == pingHeartbeatForUDPLifetime && de.probeUDPLifetime != nil {
 			de.probeUDPLifetime.lastTxID = txid
 		}
-		go de.sendDiscoPing(ep, epDisco.key(), txid, s, logLevel)
+		discoKey := epDisco.key()
+		run(func() { de.sendDiscoPing(ep, discoKey, txid, s, logLevel) })
 	}
 }
 
@@ -1932,6 +1967,31 @@ func (de *endpoint) noteConnectivityChange() {
 	for k := range de.endpointState {
 		de.endpointState[k].clear()
 	}
+	de.resetLowPowerLocked()
+}
+
+// recentPingAddrLocked returns the address that the peer most recently pinged
+// us from, if that was just now and it isn't cur. Otherwise it returns the
+// zero value.
+//
+// Without heartbeats, a low-power peer behind a NAT often comes back from idle with a
+// new address. Its ping told us that address, but we don't switch to it until
+// our own ping there is answered. Sending our reply there too, like we do over
+// DERP, means it isn't lost if the peer has no DERP connection.
+//
+// de.mu must be held.
+func (de *endpoint) recentPingAddrLocked(cur epAddr) (ret epAddr) {
+	newest := time.Now().Add(-discoPingInterval)
+	for ap, st := range de.endpointState {
+		if st.lastGotPing.After(newest) {
+			newest = st.lastGotPing
+			ret = epAddr{ap: ap}
+		}
+	}
+	if ret == cur {
+		return epAddr{}
+	}
+	return ret
 }
 
 // pingSizeToPktLen calculates the minimum path MTU that would permit
@@ -2064,6 +2124,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 				From: de.bestAddr,
 				To:   thisPong,
 			})
+			de.resetLowPowerLocked()
 			de.bestAddr.latency = latency
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
@@ -2325,6 +2386,12 @@ func (de *endpoint) stopAndReset() {
 		What: "stopAndReset-resetLocked",
 	})
 	de.resetLocked()
+	if de.lowPowerVerify != nil {
+		de.lowPowerVerify.Stop()
+		de.lowPowerVerify = nil
+	}
+	de.lowPowerUnanswered = 0
+	de.resetLowPowerLocked()
 	if de.heartBeatTimer != nil {
 		de.heartBeatTimer.Stop()
 		de.heartBeatTimer = nil

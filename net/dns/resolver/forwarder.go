@@ -436,6 +436,9 @@ type forwarder struct {
 	// node on mobile platforms; see peerAPIDoHClient.
 	mobilePeerAPIDoH func() *http.Client
 
+	// lowPowerPeerAPIDoH is like mobilePeerAPIDoH, but for low-power mode.
+	lowPowerPeerAPIDoH func() *http.Client
+
 	ctx       context.Context    // good until Close
 	ctxCancel context.CancelFunc // closes ctx
 
@@ -501,6 +504,9 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 	}
 	f.mobilePeerAPIDoH = sync.OnceValue(func() *http.Client {
 		return newPeerAPIDoHClient(dialer, dohIdleConnTimeout)
+	})
+	f.lowPowerPeerAPIDoH = sync.OnceValue(func() *http.Client {
+		return newPeerAPIDoHClient(dialer, lowPowerPeerAPIDoHIdleTimeout)
 	})
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
@@ -1208,12 +1214,22 @@ func ShouldUseRoutes(knobs *controlknobs.Knobs) bool {
 // isMobile is whether we're likely running on battery, with a cellular modem.
 const isMobile = runtime.GOOS == "ios" || runtime.GOOS == "android"
 
+// lowPowerPeerAPIDoHIdleTimeout is how long to keep idle connections to an exit
+// node's DoH server in low-power mode. It's short enough that a cellular radio
+// is still on from the query when we close the connection. Reconnecting costs a
+// round trip, but there's no TLS handshake.
+const lowPowerPeerAPIDoHIdleTimeout = 2 * time.Second
+
 // peerAPIDoHClient returns the HTTP client to use for DoH queries to an exit
 // node's peerapi.
 //
 // On mobile platforms, it's one that doesn't keep idle connections for longer
-// than dohIdleConnTimeout, for the reasons given there.
+// than dohIdleConnTimeout, for the reasons given there. In low-power mode,
+// it's even shorter.
 func (f *forwarder) peerAPIDoHClient() *http.Client {
+	if f.controlKnobs != nil && f.controlKnobs.LowPower.Load() {
+		return f.lowPowerPeerAPIDoH()
+	}
 	if isMobile {
 		return f.mobilePeerAPIDoH()
 	}

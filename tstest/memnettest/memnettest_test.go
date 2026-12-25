@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"tailscale.com/control/controlknobs"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
@@ -57,7 +58,13 @@ import (
 // tens of seconds of waiting for magicsock's timers; here it takes as
 // long as the CPU work does, and the bubble checks that every goroutine
 // exits when the nodes close.
-func TestMemnetPathFailover(t *testing.T) {
+func TestMemnetPathFailover(t *testing.T) { testMemnetPathFailover(t, false) }
+
+// TestMemnetPathFailoverLowPower is TestMemnetPathFailover with n1 in low-power
+// mode.
+func TestMemnetPathFailoverLowPower(t *testing.T) { testMemnetPathFailover(t, true) }
+
+func testMemnetPathFailover(t *testing.T, lowPower bool) {
 	synctest.Test(t, func(t *testing.T) {
 		nw := new(memnet.Network)
 		derpMap := runMemnetDERPAndSTUN(t, nw)
@@ -66,6 +73,13 @@ func TestMemnetPathFailover(t *testing.T) {
 		n2 := newMemnetNode(t, nw, derpMap, "n2", netip.MustParseAddr("100.64.0.2"))
 		n1.setPeer(t, n2, true)
 		n2.setPeer(t, n1, true)
+
+		if lowPower {
+			n1.waitHomeDERP(t, 0)
+			n2.waitHomeDERP(t, 0)
+			n1.mc.SetLowPower(true)
+			n2.mc.SetSilentDisco(true)
+		}
 
 		// n2 echoes lines back on port 80.
 		ln, err := n2.ns.ListenTCP("tcp4", netip.AddrPortFrom(n2.ip, 80).String())
@@ -150,6 +164,97 @@ func TestMemnetPathFailover(t *testing.T) {
 		d = waitPath(true)
 		t.Logf("direct again %v after unblocking UDP: %s, %s", d, n1.pathTo(n2), n2.pathTo(n1))
 		echo()
+	})
+}
+
+// TestMemnetLowPower checks that a node in low-power mode sends and receives
+// nothing while it's idle, that it can still talk to its peer after that, and
+// that everything goes back to normal when low-power mode is turned off.
+func TestMemnetLowPower(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nw := new(memnet.Network)
+		derpMap := runMemnetDERPAndSTUN(t, nw)
+		n1 := newMemnetNode(t, nw, derpMap, "n1", netip.MustParseAddr("100.64.0.1"))
+		n2 := newMemnetNode(t, nw, derpMap, "n2", netip.MustParseAddr("100.64.0.2"))
+		n1.setPeer(t, n2, true)
+		n2.setPeer(t, n1, true)
+		n1.waitHomeDERP(t, 0)
+		n2.waitHomeDERP(t, 0)
+
+		pc, err := n2.ns.ListenPacket("udp4", netip.AddrPortFrom(n2.ip, 80).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, from, err := pc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				pc.WriteTo(buf[:n], from)
+			}
+		}()
+		conn, err := n1.ns.DialContextUDP(t.Context(), netip.AddrPortFrom(n2.ip, 80))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		echo := func(when string, timeout time.Duration) {
+			t.Helper()
+			conn.SetDeadline(time.Now().Add(timeout))
+			if _, err := io.WriteString(conn, "hi"); err != nil {
+				t.Fatalf("%s: write: %v", when, err)
+			}
+			if _, err := conn.Read(make([]byte, 10)); err != nil {
+				t.Fatalf("%s: read: %v", when, err)
+			}
+		}
+		// udpSentIn returns how many UDP packets both nodes send in d.
+		udpSentIn := func(d time.Duration) int64 {
+			before := n1.udpSent.Load() + n2.udpSent.Load()
+			time.Sleep(d)
+			return n1.udpSent.Load() + n2.udpSent.Load() - before
+		}
+
+		// The first WireGuard handshake sometimes needs a retry after 5 seconds.
+		echo("first packet", 10*time.Second)
+		for range 3 {
+			echo("at start", time.Second)
+			time.Sleep(time.Second)
+		}
+		normal := udpSentIn(30 * time.Second)
+
+		n1.knobs.LowPower.Store(true)
+		n2.knobs.LowPowerPeers.Store(true)
+		n1.mc.SetLowPower(true)
+		n2.mc.SetSilentDisco(true)
+		time.Sleep(5 * time.Minute)
+		for range 5 {
+			if got := udpSentIn(time.Hour); got != 0 {
+				t.Errorf("%d UDP packets while idle; want 0", got)
+			}
+			if got := n1.mc.DERPs(); got != 0 {
+				t.Errorf("%d DERP connections while idle; want 0", got)
+			}
+			echo("after being idle", time.Second)
+			time.Sleep(5 * time.Minute)
+		}
+
+		n1.knobs.LowPower.Store(false)
+		n2.knobs.LowPowerPeers.Store(false)
+		n1.mc.SetLowPower(false)
+		n2.mc.SetSilentDisco(false)
+		time.Sleep(10 * time.Second)
+		if got := n1.mc.DERPs(); got != 1 {
+			t.Errorf("%d DERP connections after turning low-power mode off; want 1", got)
+		}
+		echo("after turning low-power mode off", time.Second)
+		time.Sleep(3 * time.Second)
+		if got := udpSentIn(30 * time.Second); got < normal*8/10 {
+			t.Errorf("%d UDP packets in 30s after turning low-power mode off; want about %d, as before it was on", got, normal)
+		}
 	})
 }
 
@@ -315,7 +420,9 @@ type memnetNode struct {
 	eng      wgengine.Engine
 	mc       *magicsock.Conn
 	ns       *netstack.Impl
-	blockUDP atomic.Bool // whether to drop UDP to anything but the STUN server
+	knobs    *controlknobs.Knobs
+	blockUDP atomic.Bool  // whether to drop UDP to anything but the STUN server
+	udpSent  atomic.Int64 // number of UDP packets sent
 
 	lastEndpoints atomic.Pointer[[]tailcfg.Endpoint] // from the engine's last status
 	lastNetInfo   atomic.Pointer[tailcfg.NetInfo]    // from magicsock's last NetInfo callback
@@ -344,7 +451,9 @@ func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, n
 		Metrics:       sys.UserMetricsRegistry(),
 		EventBus:      sys.Bus.Get(),
 
-		TestOnlyPacketListener: &blockingPacketListener{nw: nw, block: &n.blockUDP, stunPort: stunPort},
+		ControlKnobs: sys.ControlKnobs(),
+
+		TestOnlyPacketListener: &blockingPacketListener{nw: nw, block: &n.blockUDP, sent: &n.udpSent, stunPort: stunPort},
 		TestOnlyDERPDialer:     nw.Dial,
 	})
 	if err != nil {
@@ -352,6 +461,7 @@ func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, n
 	}
 	sys.Set(eng)
 	n.eng = eng
+	n.knobs = sys.ControlKnobs()
 	n.mc = sys.MagicSock.Get()
 
 	ns, err := netstack.Create(logf, sys.Tun.Get(), eng, n.mc, dialer, sys.DNSManager.Get(), sys.ProxyMapper())
@@ -502,6 +612,7 @@ func (n *memnetNode) pathTo(peer *memnetNode) string {
 type blockingPacketListener struct {
 	nw       *memnet.Network
 	block    *atomic.Bool
+	sent     *atomic.Int64 // incremented for each packet sent
 	stunPort uint16
 }
 
@@ -524,6 +635,7 @@ func (c *blockingPacketConn) blocked(dst netip.AddrPort) bool {
 }
 
 func (c *blockingPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	c.ln.sent.Add(1)
 	if ua, ok := addr.(*net.UDPAddr); ok && c.blocked(ua.AddrPort()) {
 		return len(b), nil
 	}
@@ -531,6 +643,7 @@ func (c *blockingPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (c *blockingPacketConn) WriteToUDPAddrPort(b []byte, dst netip.AddrPort) (int, error) {
+	c.ln.sent.Add(1)
 	if c.blocked(dst) {
 		return len(b), nil
 	}

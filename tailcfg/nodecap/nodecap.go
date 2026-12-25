@@ -151,6 +151,18 @@ const (
 	// peers.
 	SilentDisco Cap = "silent-disco"
 
+	// LowPower makes the client save as much battery as it can, at the cost
+	// of not being reachable by its peers while it's idle. It's for devices
+	// that only make outgoing connections, like a phone that uses an exit
+	// node. The peers it talks to should have [SilentDisco] and
+	// [LowPowerPeers] set.
+	LowPower Cap = "low-power"
+
+	// LowPowerPeers makes the client take care that replies reach peers that
+	// have [LowPower] set and that have a new address after being idle. It's
+	// for nodes like the exit node of a phone.
+	LowPowerPeers Cap = "low-power-peers"
+
 	// OneCGNATEnable makes the client prefer one big CGNAT /10 route
 	// rather than a /32 per peer. At most one of this or
 	// [OneCGNATDisable] may be set; if neither are, it's automatic.

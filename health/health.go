@@ -81,6 +81,7 @@ type Tracker struct {
 
 	inMapPoll                   bool
 	inMapPollSince              time.Time
+	mapPollParked               bool // see SetMapPollParked
 	lastMapPollEndedAt          time.Time
 	lastStreamedMapResponse     time.Time
 	lastNoiseDial               time.Time
@@ -739,6 +740,23 @@ func (t *Tracker) SetOutOfPollNetMap() {
 	t.selfCheckLocked()
 }
 
+// SetMapPollParked sets whether we're deliberately not connected to control, to
+// save power, so that it isn't reported as a problem.
+func (t *Tracker) SetMapPollParked(v bool) {
+	if t.nil() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.mapPollParked = v
+	if !v {
+		// Give the new poll time to start.
+		t.lastMapPollEndedAt = t.now()
+		t.lastStreamedMapResponse = t.now()
+	}
+	t.selfCheckLocked()
+}
+
 // GetInPollNetMap reports whether the client has an open
 // HTTP long poll open to the control plane.
 func (t *Tracker) GetInPollNetMap() bool {
@@ -1175,14 +1193,16 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 		t.setHealthyLocked(LoginStateWarnable)
 	}
 
-	if !t.inMapPoll && (t.lastMapPollEndedAt.IsZero() || now.Sub(t.lastMapPollEndedAt) > 10*time.Second) {
+	if t.mapPollParked {
+		t.setHealthyLocked(notInMapPollWarnable)
+	} else if !t.inMapPoll && (t.lastMapPollEndedAt.IsZero() || now.Sub(t.lastMapPollEndedAt) > 10*time.Second) {
 		t.setUnhealthyLocked(notInMapPollWarnable, nil)
 		return
 	} else {
 		t.setHealthyLocked(notInMapPollWarnable)
 	}
 
-	if d := now.Sub(t.lastStreamedMapResponse).Round(time.Second); d > tooIdle {
+	if d := now.Sub(t.lastStreamedMapResponse).Round(time.Second); d > tooIdle && !t.mapPollParked {
 		t.setUnhealthyLocked(mapResponseTimeoutWarnable, Args{
 			ArgDuration: d.String(),
 		})

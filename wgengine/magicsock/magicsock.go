@@ -236,6 +236,10 @@ type Conn struct {
 
 	silentDiscoOn atomic.Bool // whether silent disco is enabled
 
+	lowPowerOn       atomic.Bool                         // see lowpower.go
+	lowPowerWake     atomic.Pointer[func(pathLost bool)] // see SetLowPowerWakeFunc
+	lowPowerLastSend atomic.Int64                        // mono.Time of last send to any peer
+
 	probeUDPLifetimeOn atomic.Bool // whether probing of UDP lifetime is enabled
 
 	// noV4Send is whether IPv4 UDP is known to be unable to transmit
@@ -3026,7 +3030,7 @@ type debugFlags struct {
 }
 
 func (c *Conn) debugFlagsLocked() (f debugFlags) {
-	f.heartbeatDisabled = debugEnableSilentDisco() || c.silentDiscoOn.Load()
+	f.heartbeatDisabled = debugEnableSilentDisco() || c.silentDiscoOn.Load() || c.lowPowerOn.Load()
 	f.probeUDPLifetimeOn = c.probeUDPLifetimeOn.Load()
 	return
 }
@@ -3039,8 +3043,9 @@ func (c *Conn) SetSilentDisco(v bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	disabled := v || c.lowPowerOn.Load()
 	c.peerMap.forEachEndpoint(func(ep *endpoint) {
-		ep.setHeartbeatDisabled(v)
+		ep.setHeartbeatDisabled(disabled)
 	})
 }
 

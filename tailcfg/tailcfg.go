@@ -2570,6 +2570,8 @@ const (
 	NodeAttrDisableDeltaUpdates                  = nodecap.DisableDeltaUpdates
 	NodeAttrRandomizeClientPort                  = nodecap.RandomizeClientPort
 	NodeAttrSilentDisco                          = nodecap.SilentDisco
+	NodeAttrLowPower                             = nodecap.LowPower
+	NodeAttrLowPowerPeers                        = nodecap.LowPowerPeers
 	NodeAttrOneCGNATEnable                       = nodecap.OneCGNATEnable
 	NodeAttrOneCGNATDisable                      = nodecap.OneCGNATDisable
 	NodeAttrPeerMTUEnable                        = nodecap.PeerMTUEnable

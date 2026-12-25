@@ -10,10 +10,16 @@ import (
 	"reflect"
 	"sync/atomic"
 
+	"tailscale.com/envknob"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/opt"
+)
+
+var (
+	debugLowPower      = envknob.RegisterBool("TS_DEBUG_LOW_POWER")
+	debugLowPowerPeers = envknob.RegisterBool("TS_DEBUG_LOW_POWER_PEERS")
 )
 
 // Knobs is the set of knobs that the control plane's coordination server can
@@ -57,6 +63,16 @@ type Knobs struct {
 	// peers.
 	// Set by [nodecap.SilentDisco].
 	SilentDisco atomic.Bool
+
+	// LowPower is whether the node should save as much battery as it can, at
+	// the cost of not being reachable by peers while idle.
+	// Set by [nodecap.LowPower] or TS_DEBUG_LOW_POWER.
+	LowPower atomic.Bool
+
+	// LowPowerPeers is whether the node should help peers that have LowPower
+	// set to save battery.
+	// Set by [nodecap.LowPowerPeers] or TS_DEBUG_LOW_POWER_PEERS.
+	LowPowerPeers atomic.Bool
 
 	// LinuxForceIPTables is whether the node should use iptables for Linux
 	// netfiltering, unless overridden by the user.
@@ -201,6 +217,8 @@ func (k *Knobs) UpdateFromNodeAttributes(capMap tailcfg.NodeCapMap) {
 	setBool(&k.PeerMTUEnable, nodecap.PeerMTUEnable)
 	setBool(&k.DisableDNSForwarderTCPRetries, nodecap.DNSForwarderDisableTCPRetries)
 	setBool(&k.SilentDisco, nodecap.SilentDisco)
+	k.LowPower.Store(capMap.Contains(nodecap.LowPower) || debugLowPower())
+	k.LowPowerPeers.Store(capMap.Contains(nodecap.LowPowerPeers) || debugLowPowerPeers())
 	setBool(&k.LinuxForceIPTables, nodecap.LinuxMustUseIPTables)
 	setBool(&k.LinuxForceNfTables, nodecap.LinuxMustUseNfTables)
 	setBool(&k.ProbeUDPLifetime, nodecap.ProbeUDPLifetime)

@@ -342,6 +342,8 @@ type LocalBackend struct {
 	// The mutex protects the following elements.
 	mu syncs.Mutex
 
+	lowPower lowPowerState // see lowpower.go
+
 	// currentNodeAtomic is the current node context. It is always non-nil.
 	// It must be re-created when [LocalBackend] switches to a different profile/node
 	// (see tailscale/corp#28014 for a bug), but can be mutated in place (via its methods)
@@ -1182,7 +1184,8 @@ func (b *LocalBackend) pauseOrResumeControlClientLocked() {
 // shouldPauseControlClientLocked reports whether the control client should be paused:
 // if the LocalBackend is in Stopped state with a valid NetMap,
 // if there is no network available,
-// or if syncing preferences from the control plane has been disabled.
+// if syncing preferences from the control plane has been disabled,
+// or if it's parked in low-power mode.
 //
 // b.mu must be held.
 func (b *LocalBackend) shouldPauseControlClientLocked(prefs ipn.PrefsView) bool {
@@ -1197,6 +1200,10 @@ func (b *LocalBackend) shouldPauseControlClientLocked(prefs ipn.PrefsView) bool 
 	// it mustn’t pause until the initial netmap has been loaded.
 	isStopped := b.state == ipn.Stopped && b.NetMapNoPeers() != nil
 	if isStopped {
+		return true
+	}
+
+	if b.lowPower.parked {
 		return true
 	}
 
@@ -2242,6 +2249,9 @@ func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client
 		var oldPeers []tailcfg.NodeView
 		if b.hasPeerChangeWatcherLocked() {
 			oldPeers = cn.Peers()
+		}
+		if b.cc != nil {
+			b.noteLowPowerNetmapLocked()
 		}
 		b.setNetMapLocked(st.NetMap)
 		b.updateFilterLocked(prefs)
@@ -6151,6 +6161,7 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 		b.resetAlwaysOnOverrideLocked()
 	}
 
+	b.unparkControlLocked()              // control might need to know
 	b.pauseOrResumeControlClientLocked() // for prefs.Sync changes
 	b.updateWarnSync(prefs)
 	b.updateNoSNATExitNodeWarning(prefs)
@@ -7431,6 +7442,7 @@ func (b *LocalBackend) enterStateLocked(newState ipn.State) {
 
 		b.updateCertRefreshLoopLocked()
 	}
+	b.updateLowPowerLocked()
 	b.pauseOrResumeControlClientLocked()
 
 	// prefs may change irrespective of state; WantRunning should be explicitly
@@ -7658,6 +7670,7 @@ func (b *LocalBackend) resetControlClientLocked() controlclient.Client {
 	}
 	prev := b.cc
 	b.setControlClientLocked(nil)
+	b.resetControlParkingLocked()
 	return prev
 }
 
@@ -8092,6 +8105,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 	}
 
 	b.MagicConn().SetSilentDisco(b.ControlKnobs().SilentDisco.Load())
+	b.updateLowPowerLocked()
 	b.MagicConn().SetProbeUDPLifetime(b.ControlKnobs().ProbeUDPLifetime.Load())
 	if buildfeatures.HasRuntimeMetrics {
 		if f, ok := HookSetRuntimeMetricsEnabled.GetOk(); ok {

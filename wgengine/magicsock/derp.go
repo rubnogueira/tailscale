@@ -562,6 +562,7 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID,
 	bo := backoff.NewBackoff(fmt.Sprintf("derp-%d", regionID), c.logf, 5*time.Second)
 	var lastPacketTime time.Time
 	var lastPacketSrc key.NodePublic
+	var lastDataTime time.Time // of last derp.ReceivedPacket
 
 	for {
 		msg, connGen, err := dc.RecvDetail()
@@ -586,6 +587,10 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID,
 			}
 
 			c.logf("magicsock: [%p] derp.Recv(derp-%d): %v", dc, regionID, err)
+
+			if c.closeLowPowerIdleDERP(regionID, dc, lastDataTime) {
+				return
+			}
 
 			// If our DERP connection broke, it might be because our network
 			// conditions changed. Start that check.
@@ -614,7 +619,13 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID,
 			c.health.SetDERPRegionHealth(regionID, "") // until declared otherwise
 			c.logf("magicsock: derp-%d connected; connGen=%v", regionID, connGen)
 			continue
+		case derp.KeepAliveMessage:
+			if c.closeLowPowerIdleDERP(regionID, dc, lastDataTime) {
+				return
+			}
+			continue
 		case derp.ReceivedPacket:
+			lastDataTime = now
 			pkt = m
 			res.n = len(m.Data)
 			res.src = m.Source
@@ -1019,7 +1030,11 @@ func (c *Conn) cleanStaleDerp() {
 	}
 	c.derpCleanupTimerArmed = false
 
-	tooOld := time.Now().Add(-derpInactiveCleanupTime)
+	cleanupTime := derpInactiveCleanupTime
+	if c.lowPowerOn.Load() {
+		cleanupTime = lowPowerDERPCleanupTime
+	}
+	tooOld := time.Now().Add(-cleanupTime)
 	dirty := false
 	someNonHomeOpen := false
 	for i, ad := range c.activeDerp {
