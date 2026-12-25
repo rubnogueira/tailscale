@@ -432,6 +432,10 @@ type forwarder struct {
 
 	controlKnobs *controlknobs.Knobs // or nil
 
+	// mobilePeerAPIDoH returns the HTTP client for DoH queries to an exit
+	// node on mobile platforms; see peerAPIDoHClient.
+	mobilePeerAPIDoH func() *http.Client
+
 	ctx       context.Context    // good until Close
 	ctxCancel context.CancelFunc // closes ctx
 
@@ -495,6 +499,9 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 		verboseFwd:      verboseDNSForward(),
 		tcpQueryTimeout: defaultTCPQueryTimeout,
 	}
+	f.mobilePeerAPIDoH = sync.OnceValue(func() *http.Client {
+		return newPeerAPIDoHClient(dialer, dohIdleConnTimeout)
+	})
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
 }
@@ -835,7 +842,7 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		if !buildfeatures.HasPeerAPIClient {
 			return nil, feature.ErrUnavailable
 		}
-		res, err := f.sendDoH(ctx, rr.name.Addr, f.dialer.PeerAPIHTTPClient(), fq.packet)
+		res, err := f.sendDoH(ctx, rr.name.Addr, f.peerAPIDoHClient(), fq.packet)
 		if err != nil {
 			return nil, err
 		}
@@ -1196,6 +1203,30 @@ func ShouldUseRoutes(knobs *controlknobs.Knobs) bool {
 		doNotUseRoutes := optDNSForwardUseRoutes().EqualBool(false)
 		return !doNotUseRoutes
 	}
+}
+
+// isMobile is whether we're likely running on battery, with a cellular modem.
+const isMobile = runtime.GOOS == "ios" || runtime.GOOS == "android"
+
+// peerAPIDoHClient returns the HTTP client to use for DoH queries to an exit
+// node's peerapi.
+//
+// On mobile platforms, it's one that doesn't keep idle connections for longer
+// than dohIdleConnTimeout, for the reasons given there.
+func (f *forwarder) peerAPIDoHClient() *http.Client {
+	if isMobile {
+		return f.mobilePeerAPIDoH()
+	}
+	return f.dialer.PeerAPIHTTPClient()
+}
+
+// newPeerAPIDoHClient returns an HTTP client that's like d's peerapi client,
+// but with its own connections, which it closes when they've been idle for
+// idleTimeout.
+func newPeerAPIDoHClient(d *tsdial.Dialer, idleTimeout time.Duration) *http.Client {
+	tr := d.PeerAPITransport().Clone()
+	tr.IdleConnTimeout = idleTimeout
+	return &http.Client{Transport: tr}
 }
 
 func (f *forwarder) getDialerType() netx.DialFunc {

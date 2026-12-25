@@ -44,6 +44,42 @@ import (
 	"tailscale.com/wgengine/filter"
 )
 
+// peerAPIIdleTimeout is how long the peerapi server keeps idle HTTP connections
+// that it doesn't send TCP keepalives on. It's how long the keepalives take to
+// notice that a peer is gone (15 seconds idle, then 9 probes 15 seconds apart),
+// and longer than the 90 seconds that our clients keep idle connections.
+const peerAPIIdleTimeout = 150 * time.Second
+
+// quietIdleConns makes srv, which serves only c, not send TCP keepalives on c
+// while it's idle between HTTP requests. Instead, it closes c once it's been
+// idle for peerAPIIdleTimeout.
+//
+// By default, Go sends a keepalive every 15 seconds. If the client is a phone,
+// each one wakes up its radio, and restarts the traffic that keeps the path
+// between us alive. A phone that uses us as its exit node, and thus its DNS
+// server, almost always has an idle connection to us.
+//
+// Keepalives stay on during requests, including on hijacked connections. It
+// does nothing if c isn't a kernel TCP connection, as others don't use Go's
+// keepalive defaults.
+func quietIdleConns(srv *http.Server, c net.Conn) {
+	kc, ok := c.(interface {
+		SetKeepAliveConfig(net.KeepAliveConfig) error
+	})
+	if !ok {
+		return
+	}
+	srv.IdleTimeout = peerAPIIdleTimeout
+	srv.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateIdle:
+			kc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: false})
+		case http.StateActive:
+			kc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true}) // with Go's defaults
+		}
+	}
+}
+
 // initListenConfig, if non-nil, is called during peerAPIListener setup.
 // On iOS and macOS, it sets socket options to bind the listener to the
 // Tailscale interface. On Linux, it binds the listener to the tunnel
@@ -243,6 +279,7 @@ func (pln *peerAPIListener) ServeConn(src netip.AddrPort, c net.Conn) {
 		Handler:   h,
 		Protocols: new(http.Protocols),
 	}
+	quietIdleConns(httpServer, c)
 	httpServer.Protocols.SetHTTP1(true)
 	httpServer.Protocols.SetUnencryptedHTTP2(true) // over WireGuard; "unencrypted" means no TLS
 	go httpServer.Serve(netutil.NewOneConnListener(c, nil))
